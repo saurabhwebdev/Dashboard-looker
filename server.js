@@ -483,6 +483,15 @@ app.post('/api/exec/refresh', verifyToken, async (req, res) => {
   }
 });
 
+// ── Data health / parsing diagnostics ────────────────────────────────
+app.get('/api/exec/data-health', verifyToken, (req, res) => {
+  try {
+    res.json(execData.getDiagnostics());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ── Fallback → SPA ───────────────────────────────────────────────────
 app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));

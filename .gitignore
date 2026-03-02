@@ -1,6 +1,9 @@
 node_modules/
 .env
 uploads/
+data/
+__pycache__/
+*.pyc
 api_test.json
 qbr_test.json
 excel_data.txt

@@ -1,13 +1,6 @@
 const path = require('path');
 const fs = require('fs');
-const XLSX = require('xlsx');
-
-const { parseFTR } = require('../parsers/ftrParser');
-const { parseTeamDetails } = require('../parsers/teamParser');
-const { parseSOW } = require('../parsers/sowParser');
-const { parseGovernance } = require('../parsers/governanceParser');
-const { parseLeaveTracker } = require('../parsers/leaveParser');
-const { parseKPI } = require('../parsers/kpiParser');
+const { execSync } = require('child_process');
 
 // ══════════════════════════════════════════════════════════════════
 //  DATA SOURCE CONFIGURATION
@@ -45,31 +38,167 @@ const cache = {
     lastRefresh: null,
 };
 
+// Store diagnostics from the Python normalizer
+const diagnosticsCache = {};
+
 // ══════════════════════════════════════════════════════════════════
-//  PARSING FUNCTIONS
+//  PATHS
 // ══════════════════════════════════════════════════════════════════
 
-function safeParse(key, parserFn) {
+const PYTHON_SCRIPT = path.join(__dirname, '..', 'python', 'normalizer.py');
+const DATA_DIR = path.join(__dirname, '..', 'data');
+
+// Ensure data directory exists
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// ══════════════════════════════════════════════════════════════════
+//  PYTHON NORMALIZER BRIDGE
+// ══════════════════════════════════════════════════════════════════
+
+/**
+ * Detect Python command available on this system.
+ */
+let _pythonCmd = null;
+function getPythonCmd() {
+    if (_pythonCmd) return _pythonCmd;
+    for (const cmd of ['python', 'python3', 'py']) {
+        try {
+            execSync(`${cmd} --version`, { stdio: 'pipe', timeout: 5000 });
+            _pythonCmd = cmd;
+            return cmd;
+        } catch (_) { /* try next */ }
+    }
+    throw new Error('Python not found. Install Python 3.8+ and ensure it is on PATH.');
+}
+
+/**
+ * Run the Python normalizer for a single data source.
+ * Returns parsed data or null on failure.
+ */
+function pythonParse(key) {
     const src = DATA_SOURCES[key];
     const filePath = src.path;
     if (!filePath || !fs.existsSync(filePath)) {
         console.warn(`[ExecData] File not found for ${FRIENDLY_NAMES[key]}: ${filePath}`);
         return null;
     }
+
+    const outputPath = path.join(DATA_DIR, `${key}.json`);
+    const pythonCmd = getPythonCmd();
+
     try {
-        const result = parserFn(filePath);
-        console.log(`[ExecData] Parsed ${FRIENDLY_NAMES[key]} ✓`);
-        return result;
+        // Call Python normalizer
+        const cmd = `${pythonCmd} "${PYTHON_SCRIPT}" --source ${key} --input "${filePath}" --output "${outputPath}"`;
+        const stdout = execSync(cmd, {
+            timeout: 60000, // 60 seconds max per file
+            encoding: 'utf-8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+        // Parse the summary printed to stdout
+        let summary = {};
+        try { summary = JSON.parse(stdout.trim()); } catch (_) { /* ignore */ }
+
+        if (!summary.success) {
+            console.error(`[ExecData] Python normalizer FAILED for ${FRIENDLY_NAMES[key]}: ${summary.error || 'unknown error'}`);
+            diagnosticsCache[key] = { success: false, error: summary.error || 'unknown error' };
+            return null;
+        }
+
+        // Read the full output JSON
+        if (!fs.existsSync(outputPath)) {
+            console.error(`[ExecData] Output file not created for ${FRIENDLY_NAMES[key]}`);
+            return null;
+        }
+
+        const output = JSON.parse(fs.readFileSync(outputPath, 'utf-8'));
+
+        // Store diagnostics
+        diagnosticsCache[key] = {
+            success: true,
+            counts: summary.counts || {},
+            diagnostics: output.diagnostics || {},
+            timestamp: output.timestamp,
+        };
+
+        console.log(`[ExecData] Parsed ${FRIENDLY_NAMES[key]} via Python ✓`, summary.counts ? JSON.stringify(summary.counts) : '');
+        return output.data;
+
     } catch (err) {
-        console.error(`[ExecData] Error parsing ${FRIENDLY_NAMES[key]}:`, err.message);
+        const stderr = err.stderr ? err.stderr.toString().slice(0, 500) : '';
+        console.error(`[ExecData] Error running Python normalizer for ${FRIENDLY_NAMES[key]}:`, err.message);
+        if (stderr) console.error(`[ExecData] Python stderr: ${stderr}`);
+        diagnosticsCache[key] = { success: false, error: err.message, stderr };
         return null;
     }
 }
 
 /**
- * Download a SharePoint/OneDrive file and save locally.
- * For Google Sheets, export as xlsx.
+ * Fallback: use old Node.js parsers if Python is not available.
  */
+function nodeFallbackParse(key) {
+    const src = DATA_SOURCES[key];
+    const filePath = src.path;
+    if (!filePath || !fs.existsSync(filePath)) {
+        console.warn(`[ExecData] File not found for ${FRIENDLY_NAMES[key]}: ${filePath}`);
+        return null;
+    }
+
+    try {
+        let parserFn;
+        switch (key) {
+            case 'ftr': parserFn = require('../parsers/ftrParser').parseFTR; break;
+            case 'team': parserFn = require('../parsers/teamParser').parseTeamDetails; break;
+            case 'sow': parserFn = require('../parsers/sowParser').parseSOW; break;
+            case 'governance': parserFn = require('../parsers/governanceParser').parseGovernance; break;
+            case 'leave': parserFn = require('../parsers/leaveParser').parseLeaveTracker; break;
+            case 'kpi': parserFn = require('../parsers/kpiParser').parseKPI; break;
+            default: return null;
+        }
+        const result = parserFn(filePath);
+        console.log(`[ExecData] Parsed ${FRIENDLY_NAMES[key]} via Node fallback ✓`);
+        diagnosticsCache[key] = { success: true, method: 'node-fallback' };
+        return result;
+    } catch (err) {
+        console.error(`[ExecData] Node fallback also failed for ${FRIENDLY_NAMES[key]}:`, err.message);
+        diagnosticsCache[key] = { success: false, error: err.message, method: 'node-fallback' };
+        return null;
+    }
+}
+
+/**
+ * Parse a source — try Python first, fall back to Node.
+ */
+function safeParse(key) {
+    // Try Python normalizer first
+    let result = null;
+    let usedPython = false;
+    try {
+        getPythonCmd(); // will throw if Python not found
+        result = pythonParse(key);
+        usedPython = true;
+    } catch (err) {
+        if (err.message.includes('Python not found')) {
+            console.warn(`[ExecData] Python not available, using Node.js fallback for all sources`);
+        }
+    }
+
+    // If Python failed or not available, use Node fallback
+    if (result === null && !usedPython) {
+        result = nodeFallbackParse(key);
+    } else if (result === null && usedPython) {
+        // Python was available but parsing failed — try Node fallback too
+        console.warn(`[ExecData] Python failed for ${FRIENDLY_NAMES[key]}, trying Node fallback...`);
+        result = nodeFallbackParse(key);
+    }
+
+    return result;
+}
+
+// ══════════════════════════════════════════════════════════════════
+//  REMOTE DOWNLOAD
+// ══════════════════════════════════════════════════════════════════
+
 async function downloadRemoteFile(key) {
     const src = DATA_SOURCES[key];
     if (src.type !== 'sharepoint' && src.type !== 'google') return;
@@ -110,12 +239,10 @@ async function loadAll() {
         }
     }
 
-    cache.ftr = safeParse('ftr', parseFTR);
-    cache.team = safeParse('team', parseTeamDetails);
-    cache.sow = safeParse('sow', parseSOW);
-    cache.governance = safeParse('governance', parseGovernance);
-    cache.leave = safeParse('leave', parseLeaveTracker);
-    cache.kpi = safeParse('kpi', parseKPI);
+    // Parse all sources (Python first, Node fallback)
+    for (const key of Object.keys(DATA_SOURCES)) {
+        cache[key] = safeParse(key);
+    }
     cache.lastRefresh = new Date().toISOString();
 
     console.log(`[ExecData] All sources loaded at ${cache.lastRefresh}`);
@@ -142,6 +269,21 @@ function getSourceStatus() {
     }
     status.lastRefresh = cache.lastRefresh;
     return status;
+}
+
+/**
+ * Get diagnostics from the last parse run.
+ */
+function getDiagnostics() {
+    const result = {};
+    for (const [key, diag] of Object.entries(diagnosticsCache)) {
+        result[key] = {
+            name: FRIENDLY_NAMES[key],
+            ...diag,
+        };
+    }
+    result.lastRefresh = cache.lastRefresh;
+    return result;
 }
 
 /**
@@ -248,6 +390,7 @@ module.exports = {
     getData,
     getAllCached,
     getSourceStatus,
+    getDiagnostics,
     setUploadedFile,
     setRemoteSource,
     computeProjectHealth,
